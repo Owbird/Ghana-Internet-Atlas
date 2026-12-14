@@ -78,7 +78,7 @@ SELECT s.id,t.radio,t.mcc,t.mnc,t.area,t.cell,t.unit,t.lon,t.lat,t.range_m,t.sam
 DO $$ BEGIN IF (SELECT count(*) FROM cell_observations o JOIN cell_snapshots s ON s.id=o.snapshot_id WHERE s.source='OpenCellID' AND s.mcc=620 AND s.snapshot_date='{day}' AND s.sha256='{digest}') <> {len(rows)} THEN RAISE EXCEPTION 'snapshot count mismatch'; END IF; END $$;
 COMMIT;
 """
-    subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q'], env={**os.environ, 'PGDATABASE': os.environ['DATABASE_URL']}, input=sql, text=True, check=True, timeout=300)
+    subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-d', os.environ['DATABASE_URL']], input=sql, text=True, check=True, timeout=300)
     path.unlink()
     LOG.info('Imported %d cells for %s; deleted %s', len(rows), day, path.name)
 
