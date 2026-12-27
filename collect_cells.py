@@ -7,22 +7,27 @@ import logging
 import os
 import pathlib
 import shutil
-import subprocess
 import io
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+import psycopg
+
 ROOT = pathlib.Path(__file__).resolve().parent
 LOG = logging.getLogger(__name__)
+
+
+def snapshot_directory():
+    return pathlib.Path(os.environ.get('OPENCELLID_DATA_DIR') or ROOT / 'data' / 'opencellid')
 
 
 def download(day):
     token = os.environ['OPENCELLID_API_KEY'].strip()
     if not token:
         raise ValueError('Empty OpenCellID token')
-    directory = ROOT / 'data' / 'opencellid'
+    directory = snapshot_directory()
     directory.mkdir(parents=True, exist_ok=True)
     dest = directory / f'620-{day}.csv.gz'
     def validate(path):
@@ -67,18 +72,26 @@ def ingest(path, day):
         raise ValueError('Duplicate cell identity')
     buf = io.StringIO()
     csv.writer(buf, lineterminator='\n').writerows(rows)
-    sql = """BEGIN;
-CREATE TEMP TABLE cell_stage (radio text,mcc smallint,mnc smallint,area bigint,cell bigint,unit integer,lon double precision,lat double precision,range_m integer,samples integer,changeable integer,created_epoch bigint,updated_epoch bigint,average_signal integer) ON COMMIT DROP;
-COPY cell_stage FROM STDIN WITH (FORMAT csv);
-""" + buf.getvalue() + "\\.\n" + f"""
+    sql = f"""
 INSERT INTO mobile_networks(mcc,mnc) SELECT DISTINCT mcc,mnc FROM cell_stage ON CONFLICT DO NOTHING;
 INSERT INTO cell_snapshots(source,mcc,snapshot_date,sha256,row_count,source_url) VALUES ('OpenCellID',620,'{day}', '{digest}',{len(rows)},'https://opencellid.org/downloads/') ON CONFLICT DO NOTHING;
 INSERT INTO cell_observations(snapshot_id,radio,mcc,mnc,area,cell,unit,lon,lat,range_m,samples,changeable,source_created_at,source_updated_at,average_signal)
 SELECT s.id,t.radio,t.mcc,t.mnc,t.area,t.cell,t.unit,t.lon,t.lat,t.range_m,t.samples,t.changeable=1,to_timestamp(t.created_epoch),to_timestamp(t.updated_epoch),t.average_signal FROM cell_stage t JOIN cell_snapshots s ON s.source='OpenCellID' AND s.mcc=t.mcc AND s.snapshot_date='{day}' AND s.sha256='{digest}' ON CONFLICT DO NOTHING;
 DO $$ BEGIN IF (SELECT count(*) FROM cell_observations o JOIN cell_snapshots s ON s.id=o.snapshot_id WHERE s.source='OpenCellID' AND s.mcc=620 AND s.snapshot_date='{day}' AND s.sha256='{digest}') <> {len(rows)} THEN RAISE EXCEPTION 'snapshot count mismatch'; END IF; END $$;
-COMMIT;
 """
-    subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-d', os.environ['DATABASE_URL']], input=sql, text=True, check=True, timeout=300)
+    with psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=5) as db, db.cursor() as cursor:
+        cursor.execute("SET LOCAL statement_timeout = '300s'")
+        cursor.execute("""
+            CREATE TEMP TABLE cell_stage (
+                radio text, mcc smallint, mnc smallint, area bigint, cell bigint,
+                unit integer, lon double precision, lat double precision,
+                range_m integer, samples integer, changeable integer,
+                created_epoch bigint, updated_epoch bigint, average_signal integer
+            ) ON COMMIT DROP
+        """)
+        with cursor.copy('COPY cell_stage FROM STDIN WITH (FORMAT csv)') as copy:
+            copy.write(buf.getvalue())
+        cursor.execute(sql)
     path.unlink()
     LOG.info('Imported %d cells for %s; deleted %s', len(rows), day, path.name)
 
@@ -91,7 +104,7 @@ def main():
         if now >= target:
             target += timedelta(days=1)
         # Recover files retained after a failed import before scheduling another download.
-        for pending in sorted((ROOT / 'data' / 'opencellid').glob('620-*.csv.gz')):
+        for pending in sorted(snapshot_directory().glob('620-*.csv.gz')):
             try:
                 day = datetime.strptime(pending.name, '620-%Y-%m-%d.csv.gz').date()
                 ingest(pending, day)

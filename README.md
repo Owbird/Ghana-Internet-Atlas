@@ -7,7 +7,7 @@ HTML reports.
 
 The collector runs across multiple hosts. PostgreSQL holds the queue,
 leases, results, retry schedules and hostname-scoped request budgets. Every host runs
-`scan.py`; there is no coordinator, broker or Docker dependency.
+`scan.py`, either directly or in Docker.
 
 ## Quick start
 
@@ -49,6 +49,61 @@ For an existing collection, skip initialization and seeding and follow
 [Prepare once, before starting workers](#prepare-once-before-starting-workers)
 before launching a worker.
 
+## Docker collector
+
+With Docker and Zstandard installed, build the collector and export an archive.
+Copy the archive and `setup-image.sh` to another host to import the image there.
+
+```bash
+./build-image.sh
+./setup-image.sh dist/ghana-internet-atlas.tar.zst
+```
+
+For a first run, configure `DATABASE_URL` in `.env`, initialize the shared
+database and activate a run. Skip these two commands when joining an active run.
+
+```bash
+docker run --rm --env-file .env ghana-internet-atlas:latest /app/atlas_db.py
+docker run --rm --env-file .env ghana-internet-atlas:latest /app/build_prefixes.py --activate
+```
+
+Start a worker with a stable hostname so it keeps the same PostgreSQL request
+budget when the container is recreated:
+
+```bash
+docker run -d --name ghana-internet-atlas --restart unless-stopped \
+  --hostname "$(hostname)" --env-file .env ghana-internet-atlas:latest
+docker logs -f ghana-internet-atlas
+```
+
+Use a PostgreSQL address reachable from the container. If PostgreSQL listens
+only on the Docker host's loopback interface, add `--network host` on Linux.
+The image defaults to the InternetDB worker. Start the Next.js dashboard from `ui/`.
+
+To publish to `ghcr.io/owbird/ghana-internet-atlas:latest`, authenticate to GHCR
+and run `./build-image.sh --push`. Use `--push-only` to publish with Buildx
+without saving a local archive.
+
+### OpenCellID collector
+
+Set `OPENCELLID_API_KEY` alongside `DATABASE_URL` in `.env`. Apply the cellular
+migration once, then run the daily collector in its own container using the
+same image:
+
+```bash
+docker run --rm --env-file .env --entrypoint sh ghana-internet-atlas:latest \
+  -c 'exec psql -X -v ON_ERROR_STOP=1 -d "$DATABASE_URL" -f /app/migrations/001_cellular.sql'
+
+docker run -d --init --name ghana-internet-atlas-cells --restart unless-stopped \
+  --label datahub.role=cell-collector --env-file .env \
+  --mount type=volume,src=ghana-internet-atlas-cells,dst=/data \
+  ghana-internet-atlas:latest /app/collect_cells.py
+```
+
+Run one cell collector per database. It downloads Ghana's OpenCellID snapshot
+daily at 03:00 UTC. The volume preserves downloaded snapshots across container
+replacements so the collector can retry pending imports on startup.
+
 ## Project structure
 
 | Path | Purpose |
@@ -56,6 +111,7 @@ before launching a worker.
 | `build_prefixes.py` | Fetch Ghana's ASNs and announced routes, then seed collection jobs. |
 | `atlas_db.py`, `schema.sql` | Initialize PostgreSQL and manage runs and host request budgets. |
 | `scan.py` | Collect InternetDB records with resumable, distributed workers. |
+| `collect_cells.py`, `migrations/001_cellular.sql` | Download and import daily OpenCellID snapshots for Ghana. |
 | `measure_asn.py` | Import APNIC user estimates by ASN. |
 | `migrate.py` | Import results from a legacy SQLite database. |
 | `report.py` | Generate a standalone HTML report. |
@@ -83,7 +139,7 @@ cp .env.example .env
 # Edit .env and set DATABASE_URL to your existing central PostgreSQL database.
 ```
 
-`DATABASE_URL` is the only required environment variable. The process reads `.env`
+`DATABASE_URL` is the only required environment variable for the InternetDB worker. The process reads `.env`
 automatically; environment variables take precedence. Do not commit `.env` or
 connection strings. Use the same database on every host. PostgreSQL 14+ is required.
 Schema setup needs permission to create tables, indexes, functions and triggers.

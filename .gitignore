@@ -16,5 +16,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 /reports/
+/dist/
 /ghana_*routes*.json
 /ghana_*report*.html
